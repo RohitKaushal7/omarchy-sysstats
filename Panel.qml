@@ -1385,7 +1385,6 @@ Panel {
           return "   ·   " + root.accelLabel(id) + " " + root.accelPercentText(id)
             + (over ? " (work " + work + "% > " + limit + "%)" : "")
         }).join("")
-      + (root.drawText !== "" ? "   ·   " + root.drawText + " from battery" : "")
       + (root.diskLow
         ? "   ·   Disk " + root.diskMount + " " + root.diskFreeGb.toFixed(1) + " GB free (under "
           + (root.diskFloor >= 10 ? root.diskFloor.toFixed(0) : root.diskFloor.toFixed(1)) + " GB)"
