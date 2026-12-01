@@ -82,6 +82,14 @@ readout. The panel carries exact numbers.
   that does not exist reads *unavailable*, and one that stops answering, such
   as a hung network share, reads *not responding*, rather than either keeping
   old figures.
+- **Power draw**: on battery, the footer leads with what the whole laptop is
+  drawing, such as *11 W on battery*, and the bar's tooltip adds it too. That
+  is the battery's discharge rate, taken from UPower (the same source as
+  Omarchy's power panel), so it costs nothing to read and updates as often as
+  UPower does. On AC there is no figure: a plugged-in battery reports 0 W or
+  its charge rate, neither of which is what the machine uses. Power for each
+  chip is not shown: Intel's and AMD's CPU energy counters are root-only, and
+  NVIDIA's needs `nvidia-smi`.
 
 The same goes for every figure that stops arriving: three intervals without a
 fresh one and it reads as *not responding* or an em dash, never as the last

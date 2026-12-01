@@ -43,6 +43,7 @@
 import QtQuick
 import QtQuick.Shapes
 import Quickshell.Io
+import Quickshell.Services.UPower
 import qs.Commons
 import qs.Ui
 
@@ -240,6 +241,22 @@ Panel {
   property real readBytesPerSec: 0
   property real writeBytesPerSec: 0
 
+  // Whole-machine draw, on battery only: the battery's discharge rate is
+  // everything the laptop uses. On AC most batteries report 0 W or their
+  // charge rate, neither of which is the machine's draw. From UPower, which
+  // already polls the battery for the shell's power panel, so this reads
+  // nothing itself; it updates as often as UPower does, every few seconds
+  // to half a minute depending on the battery. -1 when there is no figure.
+  readonly property real batteryWatts: {
+    var d = UPower.displayDevice
+    if (!d || !d.isPresent || !UPower.onBattery) return -1
+    var rate = Math.abs(Number(d.changeRate) || 0)
+    return rate > 0 ? rate : -1
+  }
+  readonly property string drawText: batteryWatts > 0
+    ? (batteryWatts < 10 ? batteryWatts.toFixed(1) : Math.round(batteryWatts)) + " W"
+    : ""
+
   readonly property string cpuPercentText: coreStale ? "—" : Math.round(cpuLoad * 100) + "%"
   // CPU and memory as far as colour and fill go: nothing while stale.
   readonly property real cpuShown: coreStale ? 0 : cpuLoad
@@ -362,7 +379,8 @@ Panel {
 
   function usersText(id) {
     var names = root.gpuUsers[id]
-    if (!names) return "…"
+    // Not looked yet, or looked before nameProbe said which nodes are its.
+    if (!names || !(root.accelInfo[id] && root.accelInfo[id].nodes)) return "…"
     return names.length === 0 ? "none" : names.join(" · ")
   }
 
@@ -597,7 +615,7 @@ Panel {
       // needs, and "UHD" alone would say too little. "RTX 4050 Max-Q / Mobile", "RTX 4060 Laptop": the cell
       // already sits on a laptop.
       name = name.replace(/^.*?\b(?=(UHD|Iris Xe) Graphics\b)/, "")
-        .replace(/\s+(Max-Q\s*\/\s*Mobile|Max-Q|Mobile|Laptop)$/, "")
+        .replace(/\s+(Max-Q\s*\/\s*Mobile|Max-Q|Mobile|Laptop|Lite Hash Rate)$/, "")
       // "Arc 130V/140V", "Radeon 780M", "RTX 4050 Max-Q / Mobile": the
       // brand already says graphics, and RTX already says GeForce.
       name = name.replace(/^(Arc|Radeon|Iris Xe)\s+Graphics\b/, "$1").replace(/^GeForce\s+(?=RTX|GTX|MX)/, "")
@@ -1337,6 +1355,7 @@ Panel {
           return "   ·   " + root.accelLabel(id) + " " + root.accelPercentText(id)
             + (over ? " (work " + work + "% > " + limit + "%)" : "")
         }).join("")
+      + (root.drawText !== "" ? "   ·   " + root.drawText + " from battery" : "")
       + (root.diskLow
         ? "   ·   Disk " + root.diskMount + " " + root.diskFreeGb.toFixed(1) + " GB free (under "
           + (root.diskFloor >= 10 ? root.diskFloor.toFixed(0) : root.diskFloor.toFixed(1)) + " GB)"
@@ -1826,14 +1845,29 @@ Panel {
           width: parent.width
           implicitHeight: Math.max(refreshNote.implicitHeight, footerLinks.implicitHeight)
 
-          PlainText {
+          // The machine's draw on battery leads, bright: it is the one
+          // figure down here worth reading.
+          Row {
             id: refreshNote
             anchors.left: parent.left
             anchors.verticalCenter: parent.verticalCenter
-            text: "updated every " + Math.round(root.refreshMs / 1000) + "s"
-            color: Qt.darker(root.bar.foreground, 1.4)
-            font.family: root.bar.fontFamily
-            font.pixelSize: Style.font.caption
+
+            PlainText {
+              text: root.drawText
+              visible: text !== ""
+              color: root.bar.foreground
+              font.family: root.bar.fontFamily
+              font.pixelSize: Style.font.caption
+              font.bold: true
+            }
+
+            PlainText {
+              text: (root.drawText !== "" ? " on battery · every " : "updated every ")
+                + Math.round(root.refreshMs / 1000) + "s"
+              color: Qt.darker(root.bar.foreground, 1.4)
+              font.family: root.bar.fontFamily
+              font.pixelSize: Style.font.caption
+            }
           }
 
           Row {
