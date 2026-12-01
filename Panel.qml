@@ -288,6 +288,9 @@ Panel {
   // names, or absent before the first look. Read only while the panel is
   // open, and only for a GPU that drives no screen.
   property var gpuUsers: ({})
+  // Per device, name -> 1 for a GPU client, 0 for a process holding only
+  // the display node.
+  property var gpuUserRanks: ({})
   // Devices with a load trace, for the graph's legend. Like accelIds, only
   // reassigned when the set changes.
   property var tracedIds: []
@@ -371,17 +374,34 @@ Panel {
     return false
   }
 
-  // The line under the accelerator cells: who holds each offload GPU.
-  readonly property var offloadIds: {
-    var ids = root.gpuIds()
-    return ids.filter(function(id) { return root.offloadGpu(id) })
+  // Who holds an offload GPU open: null until the first look (or before
+  // nameProbe has said which device nodes are its), else a sorted list.
+  function gpuUserList(id) {
+    var names = root.gpuUsers[id]
+    return names && root.accelInfo[id] && root.accelInfo[id].nodes ? names : null
   }
 
+  // The APPS fact: the first app and how many more, "cs2 +9".
   function usersText(id) {
-    var names = root.gpuUsers[id]
-    // Not looked yet, or looked before nameProbe said which nodes are its.
-    if (!names || !(root.accelInfo[id] && root.accelInfo[id].nodes)) return "…"
-    return names.length === 0 ? "none" : names.join(" · ")
+    var names = root.gpuUserList(id)
+    if (!names) return "…"
+    if (names.length === 0) return "none"
+    return names.length > 1 ? names[0] + " +" + (names.length - 1) : names[0]
+  }
+
+  // Hover list behind the APPS fact, one app per line. Processes holding
+  // only the display node are marked, since they watch its outputs rather
+  // than run work on it. Empty when there is nothing to list.
+  readonly property int usersTipCap: 20
+  function usersTip(id) {
+    var names = root.gpuUserList(id)
+    if (!names || names.length === 0) return ""
+    var ranks = root.gpuUserRanks[id] || {}
+    var lines = [names.length + (names.length === 1 ? " app holds " : " apps hold ") + root.accelLabel(id) + " open"]
+    var shown = names.slice(0, root.usersTipCap)
+    for (var i = 0; i < shown.length; i++) lines.push("  " + shown[i] + (ranks[shown[i]] === 0 ? "  · display only" : ""))
+    if (names.length > shown.length) lines.push("  +" + (names.length - shown.length) + " more")
+    return lines.join("\n")
   }
 
   function accelTint(id) {
@@ -398,10 +418,19 @@ Panel {
     return Math.round(s.busy * 100) + "%"
   }
 
-  // Two label/value pairs for a device's cell beside its gauge.
+  // Two label/value pairs for a device's cell beside its gauge. On a
+  // hybrid laptop's offload GPU the second is APPS, with the full list as
+  // a third element, shown on hover.
   function accelFacts(id) {
     var s = root.accelState[id]
     if (!s) return []
+    var facts = root.deviceFacts(id, s)
+    if (root.offloadGpu(id) && !root.deviceStale && facts.length > 1)
+      facts[1] = ["APPS", root.usersText(id), root.usersTip(id)]
+    return facts
+  }
+
+  function deviceFacts(id, s) {
     var info = root.accelInfo[id] || {}
     if (root.unmeasured(s)) {
       var driver = info.driver || "—"
@@ -690,6 +719,7 @@ Panel {
         return x.toLowerCase() < y.toLowerCase() ? -1 : 1
       })
     }
+    root.gpuUserRanks = sets
     root.gpuUsers = users
   }
 
@@ -1746,35 +1776,6 @@ Panel {
               }
             }
           }
-
-          // Who holds the offload GPU open, the full width of the section
-          // since names do not fit a cell. GPU clients first, then
-          // processes holding only its display node (the compositor).
-          Row {
-            id: usersRow
-            width: parent.width
-            spacing: Style.space(8)
-            visible: root.offloadIds.length > 0 && !root.deviceStale
-
-            PlainText {
-              id: usersLabel
-              text: root.offloadIds.map(function(id) { return "APPS ON " + root.accelLabel(id) }).join(" / ")
-              color: Qt.darker(root.bar.foreground, 1.4)
-              font.family: root.bar.fontFamily
-              font.pixelSize: Style.font.caption
-              font.bold: true
-              font.letterSpacing: 1.2
-            }
-
-            PlainText {
-              width: Math.max(0, usersRow.width - usersLabel.implicitWidth - usersRow.spacing)
-              text: root.offloadIds.map(function(id) { return root.usersText(id) }).join(" / ")
-              color: root.bar.foreground
-              font.family: root.bar.fontFamily
-              font.pixelSize: Style.font.bodySmall
-              elide: Text.ElideRight
-            }
-          }
         }
 
         SectionGap { visible: root.accelIds.length > 0 }
@@ -2113,7 +2114,9 @@ Panel {
 
   component FactRow: Row {
     id: factRow
+    // [label, value] or [label, value, hover text].
     property var pair: ["", ""]
+    readonly property string tip: pair[2] || ""
     spacing: Style.space(6)
 
     PlainText {
@@ -2128,12 +2131,46 @@ Panel {
     }
 
     PlainText {
+      id: factValue
       width: Math.max(0, factRow.width - factLabel.width - factRow.spacing)
       text: pair[1]
       elide: Text.ElideRight
       color: root.bar.foreground
       font.family: root.bar.fontFamily
       font.pixelSize: Style.font.bodySmall
+      // A dotted rule says there is more behind it; solid while hovered.
+      Rectangle {
+        visible: factRow.tip !== ""
+        y: parent.height - 1
+        width: Math.min(parent.width, parent.contentWidth)
+        height: 1
+        color: root.bar.foreground
+        opacity: factHover.containsMouse ? 0.7 : 0.25
+      }
+
+      MouseArea {
+        id: factHover
+        anchors.fill: parent
+        anchors.margins: -Style.space(3)
+        enabled: factRow.tip !== ""
+        hoverEnabled: true
+        acceptedButtons: Qt.NoButton
+      }
+
+      // Above the figure, slid sideways to stay inside the panel: Qt
+      // centres a tooltip on its item, which runs off the edge from the
+      // right-hand column.
+      PanelToolTip {
+        visible: factHover.containsMouse && factRow.tip !== ""
+        text: factRow.tip
+        delay: 250
+        y: -height - Style.space(6)
+        x: {
+          var origin = factValue.mapToItem(column, 0, 0)
+          var left = origin.x + factValue.width / 2 - width / 2
+          return Math.max(0, Math.min(column.width - width, left)) - origin.x
+        }
+      }
     }
   }
 

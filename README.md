@@ -72,7 +72,7 @@ readout. The panel carries exact numbers.
   powered down dims and reads *asleep* rather than a misleading 0%. Machines
   without one simply leave the column out. On a hybrid laptop the GPUs are
   labelled *iGPU* and *dGPU*, the header says which one drives the screens,
-  and a line under the gauges lists the apps holding the dGPU open (see
+  and the dGPU's *APPS* row names what is holding it open (see
   [Hybrid laptops](#hybrid-laptops)).
 - **Capacity**: memory and the chosen mount side by side. The memory bar is
   split: solid for what apps hold, dim for cache the kernel will hand back on
@@ -154,9 +154,11 @@ Otherwise they read *GPU0*, *GPU1*, by card number.
 - **A GPU without a load figure** (NVIDIA's driver publishes none in sysfs)
   shows *on* or *off*. Its arc and *AWAKE* figure are the share of the last
   minute it spent awake, and an *off* dGPU dims like a sleeping NPU.
-- **What keeps the dGPU awake.** While the panel is open, *APPS ON dGPU*
-  lists the processes holding it open, GPU clients first, then any process
-  holding only its display node, such as the compositor. A dGPU sleeps only
+- **What keeps the dGPU awake.** While the panel is open, the dGPU's cell
+  swaps its second row for *APPS*: the first process holding it open and how
+  many more, such as *cs2 +9*. Hover it for the full list, GPU clients first,
+  then any process holding only its display node, such as the compositor,
+  marked *display only*. A dGPU sleeps only
   once nothing holds it, so this is the list to check when the battery drains
   faster than it should. It covers your own processes only: other users',
   root's included, are not visible without privileges. A child process can
