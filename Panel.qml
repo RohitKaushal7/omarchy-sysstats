@@ -28,6 +28,17 @@
 // accounting costs. amdgpu reports gpu_busy_percent directly.
 // A runtime-suspended device is never read: on a dGPU that read would wake
 // it out of D3 and cost more power than the widget is worth.
+//
+// Every GPU gets a cell, including ones whose driver reports no load
+// (NVIDIA's, nouveau). For those the cell shows what the PCI core knows
+// without touching the driver: whether the chip is awake, and the share of
+// the last minute it spent awake. On a hybrid laptop the GPUs are told apart
+// as iGPU and dGPU where that is certain, the section header says which one
+// drives the screens (from the DRM connectors' cached state, which reads
+// nothing from the hardware), and while the panel is open the GPU that does
+// not drive a screen lists the apps holding it open, which are what keep a
+// dGPU awake. That list comes from the fd links in /proc, so it shows the
+// user's own processes only.
 
 import QtQuick
 import QtQuick.Shapes
@@ -246,6 +257,24 @@ Panel {
   // deviceProbe's own clock, for its deltas: it runs apart from the sampler.
   property real prevDeviceUptime: -1
 
+  // Per-GPU facts that change only with hardware, from nameProbe: PCI
+  // address, vendor id, driver, iGPU/dGPU ("i", "d" or "" when unsure) and
+  // the device nodes that open it.
+  property var accelInfo: ({})
+  // Drivers that report load. Any other GPU is shown awake or asleep only.
+  readonly property var loadDrivers: ({ i915: true, xe: true, amdgpu: true })
+  // Runtime-PM samples per device, {t, active, suspended} in seconds and
+  // ms, covering the last awakeWindow seconds, for the awake share.
+  property var awakeSamples: ({})
+  readonly property real awakeWindow: 60
+  // Processes holding each GPU open, keyed by device: a sorted list of
+  // names, or absent before the first look. Read only while the panel is
+  // open, and only for a GPU that drives no screen.
+  property var gpuUsers: ({})
+  // Devices with a load trace, for the graph's legend. Like accelIds, only
+  // reassigned when the set changes.
+  property var tracedIds: []
+
   // Trace and gauge colours come from the theme's ANSI cyan/magenta/blue so
   // they follow theme switches; these are the fallbacks for themes without.
   property color gpuTint: "#5dcaa5"
@@ -254,11 +283,87 @@ Panel {
 
   function accelKind(id) { return String(id).indexOf("accel") === 0 ? "npu" : "gpu" }
 
+  // iGPU or dGPU where nameProbe could tell; otherwise GPU, numbered by
+  // card when there is more than one, as are NPUs. Two of the same class
+  // are numbered in turn: dGPU 1, dGPU 2.
   function accelLabel(id) {
     var kind = root.accelKind(id)
+    var cls = kind === "gpu" ? root.gpuClass(id) : ""
+    if (cls !== "") {
+      var name = cls === "i" ? "iGPU" : "dGPU"
+      var peers = root.accelIds.filter(function(other) {
+        return root.accelKind(other) === "gpu" && root.gpuClass(other) === cls
+      })
+      return peers.length > 1 ? name + " " + (peers.indexOf(id) + 1) : name
+    }
     var same = root.accelIds.filter(function(other) { return root.accelKind(other) === kind })
     var label = kind.toUpperCase()
     return same.length > 1 ? label + String(id).replace(/^\D+/, "") : label
+  }
+
+  function gpuClass(id) {
+    var info = root.accelInfo[id]
+    return info && info.cls ? info.cls : ""
+  }
+
+  function gpuIds() {
+    return root.accelIds.filter(function(id) { return root.accelKind(id) === "gpu" })
+  }
+
+  // A GPU with no load figure from its driver: shown awake or asleep.
+  function unmeasured(s) {
+    return !!s && s.kind === "gpu" && !s.measured
+  }
+
+  // GPUs showing a picture: those with an enabled output, or while every
+  // screen is off (DPMS), those with one plugged in.
+  readonly property var displayGpus: {
+    var on = []
+    var plugged = []
+    var ids = root.gpuIds()
+    for (var i = 0; i < ids.length; i++) {
+      var outs = (root.accelState[ids[i]] || {}).outputs || []
+      if (outs.some(function(o) { return o.on })) on.push(ids[i])
+      if (outs.length > 0) plugged.push(ids[i])
+    }
+    return on.length > 0 ? on : plugged
+  }
+
+  // Header figure: which GPU the screens hang off. Only worth saying when
+  // there is a choice of GPU, or the one there is is a dGPU.
+  readonly property string displayText: {
+    var ids = root.displayGpus
+    if (ids.length === 0) return ""
+    var gpus = root.gpuIds()
+    if (gpus.length < 2 && root.gpuClass(ids[0]) !== "d") return ""
+    return "DISPLAY  " + ids.map(function(id) { return root.accelLabel(id) }).join(" + ")
+  }
+
+  // A GPU that drives no screen while another does: the offload GPU of a
+  // hybrid laptop, whose users are what keep it awake. Not an iGPU, which
+  // costs next to nothing to keep awake: in a laptop's dGPU-only (MUX)
+  // mode its users are just apps, not news.
+  function offloadGpu(id) {
+    return root.accelKind(id) === "gpu" && root.gpuClass(id) !== "i" && root.gpuIds().length > 1
+      && root.displayGpus.length > 0 && root.displayGpus.indexOf(id) < 0
+  }
+
+  readonly property bool hasOffloadGpu: {
+    var ids = root.gpuIds()
+    for (var i = 0; i < ids.length; i++) if (root.offloadGpu(ids[i])) return true
+    return false
+  }
+
+  // The line under the accelerator cells: who holds each offload GPU.
+  readonly property var offloadIds: {
+    var ids = root.gpuIds()
+    return ids.filter(function(id) { return root.offloadGpu(id) })
+  }
+
+  function usersText(id) {
+    var names = root.gpuUsers[id]
+    if (!names) return "…"
+    return names.length === 0 ? "none" : names.join(" · ")
   }
 
   function accelTint(id) {
@@ -269,7 +374,9 @@ Panel {
 
   function accelPercentText(id) {
     var s = root.accelState[id]
-    if (!s || root.deviceStale || s.asleep || s.busy < 0) return "—"
+    if (!s || root.deviceStale) return "—"
+    if (root.unmeasured(s)) return s.asleep ? "off" : "on"
+    if (s.asleep || s.busy < 0) return "—"
     return Math.round(s.busy * 100) + "%"
   }
 
@@ -277,6 +384,15 @@ Panel {
   function accelFacts(id) {
     var s = root.accelState[id]
     if (!s) return []
+    var info = root.accelInfo[id] || {}
+    if (root.unmeasured(s)) {
+      var driver = info.driver || "—"
+      if (root.deviceStale) return [["AWAKE", "—"], ["DRIVER", driver]]
+      return [
+        ["AWAKE", s.awake >= 0 ? Math.round(s.awake * 100) + "%" : (s.asleep ? "asleep" : "—")],
+        ["DRIVER", driver]
+      ]
+    }
     if (root.deviceStale) return s.kind === "npu"
       ? [["CLOCK", "—"], ["MEM", "—"]]
       : [["MEDIA", "—"], ["CLOCK", "—"]]
@@ -311,18 +427,44 @@ Panel {
     return Math.max(0, Math.min(1, (value - before) / (elapsed * unitsPerSecond)))
   }
 
-  function updateAccelerators(records, elapsed) {
+  // Share of the window a device spent runtime-active, from the PM core's
+  // own counters, which it reads without touching the device. -1 until
+  // there are two samples, or when the counters are missing (no runtime
+  // PM) or went backwards (driver rebind).
+  function awakeShare(id, uptime, activeMs, suspendedMs, samplesOut) {
+    if (!(uptime >= 0) || !(activeMs >= 0) || !(suspendedMs >= 0)) return -1
+    var samples = (root.awakeSamples[id] || []).slice()
+    var last = samples.length > 0 ? samples[samples.length - 1] : null
+    if (last && (uptime <= last.t || activeMs < last.active || suspendedMs < last.suspended)) samples = []
+    samples.push({ t: uptime, active: activeMs, suspended: suspendedMs })
+    while (samples.length > 2 && samples[1].t <= uptime - root.awakeWindow) samples.shift()
+    samplesOut[id] = samples
+
+    var first = samples[0]
+    var span = (activeMs - first.active) + (suspendedMs - first.suspended)
+    return span > 0 ? Math.max(0, Math.min(1, (activeMs - first.active) / span)) : -1
+  }
+
+  function updateAccelerators(records, elapsed, uptime) {
     var prev = root.prevAccel
     var next = {}
     var state = {}
     var ids = []
+    var samples = {}
 
     for (var i = 0; i < records.length; i++) {
       var r = records[i]
       var id = r[1]
       var s = state[id]
       if (!s) {
-        s = state[id] = { kind: r[0], stale: root.deviceStale, asleep: false, busy: -1, media: -1, clock: -1, clockMhz: 0, memBytes: -1 }
+        var info = root.accelInfo[id]
+        s = state[id] = {
+          kind: r[0], stale: root.deviceStale, asleep: false, busy: -1, media: -1, clock: -1, clockMhz: 0,
+          memBytes: -1, awake: -1, outputs: [],
+          // By driver once nameProbe has named it; until then, by whether
+          // a load record arrives this tick.
+          measured: r[0] === "npu" || (info && info.driver ? root.loadDrivers[info.driver] === true : false)
+        }
         ids.push(id)
       }
 
@@ -335,11 +477,18 @@ Panel {
         s.clock = npuMax > 0 ? Math.min(1, s.clockMhz / npuMax) : -1
         var mem = parseFloat(r[6])
         s.memBytes = isNaN(mem) ? -1 : mem
-      } else if (r[2] === "suspended") {
-        // Nothing read, so nothing carried into `next`: the counters are
-        // diffed afresh once the device wakes rather than across the nap.
-        s.asleep = true
+      } else if (r[2] === "dev") {
+        // gpu <id> dev <runtime_status> <active_ms> <suspended_ms>
+        // A suspended device sends nothing after this, so nothing is
+        // carried into `next`: its load counters are diffed afresh once it
+        // wakes rather than across the nap.
+        s.asleep = r[3] === "suspended"
+        s.awake = root.awakeShare(id, uptime, parseFloat(r[4]), parseFloat(r[5]), samples)
+      } else if (r[2] === "out") {
+        // gpu <id> out <connector> <enabled|disabled>; connected ones only.
+        s.outputs.push({ name: r[3], on: r[4] === "enabled" })
       } else if (r[2] === "idle") {
+        s.measured = true
         // gpu <id> idle <gt-name> <idle_ms> <cur_mhz> <max_mhz>
         var idle = root.counterShare(prev, next, id + "/" + r[3], parseFloat(r[4]), 1000, elapsed)
         var awake = idle < 0 ? -1 : 1 - idle
@@ -355,14 +504,23 @@ Panel {
         }
       } else if (r[2] === "busy") {
         // gpu <id> busy <percent>
+        s.measured = true
         s.busy = Math.max(0, Math.min(1, (parseFloat(r[3]) || 0) / 100))
       }
     }
 
     var history = {}
+    var traced = []
     for (var j = 0; j < ids.length; j++) {
       var key = ids[j]
       var st = state[key]
+      // No load to draw: the cell shows awake or asleep, and the graph
+      // leaves it out rather than tracing a made-up line.
+      if (root.unmeasured(st)) {
+        history[key] = []
+        continue
+      }
+      traced.push(key)
       if (st.asleep && st.busy < 0) st.busy = 0
       var past = root.accelHistory[key] || []
       if (st.busy >= 0) {
@@ -373,9 +531,11 @@ Panel {
     }
 
     root.prevAccel = next
+    root.awakeSamples = samples
     root.accelState = state
     root.accelHistory = history
     if (ids.join(" ") !== root.accelIds.join(" ")) root.accelIds = ids
+    if (traced.join(" ") !== root.tracedIds.join(" ")) root.tracedIds = traced
 
     root.gpuOver = root.overLimit(ids, state, "gpu", root.gpuAlertAt)
     root.npuOver = root.overLimit(ids, state, "npu", root.npuAlertAt)
@@ -401,23 +561,46 @@ Panel {
     return s.busy * (s.clock >= 0 ? s.clock : 1) * 100
   }
 
-  // `lspci -mm` line -> short device name: "Arc 130V/140V" rather
-  // than "Core Ultra 200V Series Processors Arc Graphics 130V/140V GPU".
+  // nameProbe output, per device: "info <id> <pci-address> <vendor-id>
+  // <driver> <render-node>", then "name <id> <lspci -mm line>". The name
+  // is shortened: "Arc 130V/140V" rather than "Core Ultra 200V Series
+  // Processors Arc Graphics 130V/140V GPU".
   function parseNames(text) {
     var names = {}
+    var info = {}
     var lines = String(text).split("\n")
     for (var i = 0; i < lines.length; i++) {
-      var id = lines[i].split(/\s+/)[0]
+      var fields = lines[i].split(/\s+/)
+      var id = fields[1]
+      if (!id) continue
+
+      if (fields[0] === "info") {
+        info[id] = {
+          address: fields[2] || "",
+          vendor: fields[3] || "",
+          driver: fields[4] && fields[4] !== "-" ? fields[4] : "",
+          render: fields[5] && fields[5] !== "-" ? fields[5] : "",
+          cls: ""
+        }
+        continue
+      }
+
       var quoted = lines[i].match(/"[^"]*"/g)
-      if (!id || !quoted || quoted.length < 3) continue
+      if (fields[0] !== "name" || !quoted || quoted.length < 3) continue
 
       var vendor = quoted[1].replace(/"/g, "")
       var name = quoted[2].replace(/"/g, "")
       var bracket = name.match(/\[([^\]]+)\]/)
       if (bracket) name = bracket[1]
       name = name.replace(/^.*\bProcessors?\s+/, "").replace(/\s+(GPU|Graphics Controller)$/, "")
-      // "Arc 130V/140V", "Radeon 780M": the brand already says graphics.
-      name = name.replace(/^(Arc|Radeon|Iris Xe|UHD)\s+Graphics\b/, "$1")
+      // "Raptor Lake-S UHD Graphics": the codename says nothing the cell
+      // needs, and "UHD" alone would say too little. "RTX 4050 Max-Q / Mobile", "RTX 4060 Laptop": the cell
+      // already sits on a laptop.
+      name = name.replace(/^.*?\b(?=(UHD|Iris Xe) Graphics\b)/, "")
+        .replace(/\s+(Max-Q\s*\/\s*Mobile|Max-Q|Mobile|Laptop)$/, "")
+      // "Arc 130V/140V", "Radeon 780M", "RTX 4050 Max-Q / Mobile": the
+      // brand already says graphics, and RTX already says GeForce.
+      name = name.replace(/^(Arc|Radeon|Iris Xe)\s+Graphics\b/, "$1").replace(/^GeForce\s+(?=RTX|GTX|MX)/, "")
 
       var kind = root.accelKind(id).toUpperCase()
       if (name === "" || name.toUpperCase() === kind) {
@@ -426,7 +609,70 @@ Panel {
       }
       names[id] = name
     }
+    root.classifyGpus(info)
+    root.accelInfo = info
     root.accelNames = names
+  }
+
+  // iGPU or dGPU, only where it is certain. NVIDIA's are discrete (no
+  // Tegra here). Intel's integrated GPU is always at 00:02.0; any other
+  // Intel GPU is an Arc card. AMD's APU graphics sit behind a bridge like a
+  // card does, so an AMD GPU is classed only as the other half of a pair
+  // whose partner is known. Also gives each NVIDIA GPU its /dev/nvidiaN
+  // node: the driver numbers them in PCI order.
+  function classifyGpus(info) {
+    var gpus = Object.keys(info).filter(function(id) { return root.accelKind(id) === "gpu" })
+    gpus.sort(function(a, b) { return info[a].address < info[b].address ? -1 : 1 })
+    var nvidia = 0
+    for (var i = 0; i < gpus.length; i++) {
+      var g = info[gpus[i]]
+      if (g.vendor === "0x10de") g.cls = "d"
+      else if (g.vendor === "0x8086") g.cls = /:00:02\.0$/.test(g.address) ? "i" : "d"
+      var nodes = ["/dev/dri/" + gpus[i]]
+      if (g.render !== "") nodes.push("/dev/dri/" + g.render)
+      if (g.driver === "nvidia") nodes.push("/dev/nvidia" + nvidia++)
+      g.nodes = nodes
+    }
+    if (gpus.length === 2) {
+      var a = info[gpus[0]]
+      var b = info[gpus[1]]
+      if (a.cls === "" && b.cls !== "") a.cls = b.cls === "d" ? "i" : "d"
+      else if (b.cls === "" && a.cls !== "") b.cls = a.cls === "d" ? "i" : "d"
+    }
+  }
+
+  // userProbe output: "use <pid> <device-node> <comm>" per open fd.
+  function parseUsers(text) {
+    var owner = {}
+    for (var id in root.accelInfo) {
+      var nodes = root.accelInfo[id].nodes || []
+      for (var n = 0; n < nodes.length; n++) owner[nodes[n]] = id
+    }
+
+    var sets = {}
+    var gpus = root.gpuIds()
+    for (var g = 0; g < gpus.length; g++) sets[gpus[g]] = {}
+    var lines = String(text).split("\n")
+    for (var i = 0; i < lines.length; i++) {
+      var m = lines[i].match(/^use \d+ (\S+) (.+)$/)
+      if (!m || owner[m[1]] === undefined) continue
+      // 1 for a render or NVIDIA node (a GPU client), 0 for the display
+      // node alone (a compositor that only watches the outputs).
+      var rank = /^\/dev\/dri\/card/.test(m[1]) ? 0 : 1
+      var set = sets[owner[m[1]]]
+      if (!set) continue
+      set[m[2]] = Math.max(set[m[2]] || 0, rank)
+    }
+
+    var users = {}
+    for (var key in sets) {
+      var ranks = sets[key]
+      users[key] = Object.keys(ranks).sort(function(x, y) {
+        if (ranks[x] !== ranks[y]) return ranks[y] - ranks[x]
+        return x.toLowerCase() < y.toLowerCase() ? -1 : 1
+      })
+    }
+    root.gpuUsers = users
   }
 
   function loadPalette(raw) {
@@ -669,7 +915,7 @@ Panel {
     if (elapsed > root.staleTicks * root.refreshMs / 1000) elapsed = -1
     // Before the update, which stamps each device with deviceStale.
     if (complete && elapsed > 0) root.deviceAge = 0
-    root.updateAccelerators(records, elapsed)
+    root.updateAccelerators(records, elapsed, uptime)
     if (uptime >= 0) root.prevDeviceUptime = uptime
   }
 
@@ -696,6 +942,7 @@ Panel {
     root.accelState = marked
     root.accelHistory = ({})
     root.prevAccel = ({})
+    root.awakeSamples = ({})
     root.prevDeviceUptime = -1
     root.throttleSamples = []
     root.throttleShare = 0
@@ -838,7 +1085,18 @@ Panel {
 
   onCpuHistoryChanged: sparkline.requestPaint()
   onInkChanged: sparkline.requestPaint()
-  onOpenedChanged: if (opened) { startSampler(); sparkline.requestPaint() }
+  onOpenedChanged: {
+    if (opened) {
+      startSampler()
+      startUserProbe()
+      sparkline.requestPaint()
+    } else {
+      // Not kept while closed: the next open looks afresh rather than
+      // showing who held the GPU minutes ago.
+      gpuUsers = ({})
+    }
+  }
+  onHasOffloadGpuChanged: startUserProbe()
 
   Process {
     id: sampler
@@ -870,9 +1128,17 @@ Panel {
       "read up _ < /proc/uptime; echo \"uptime $up\"; " +
       // card0-DP-1 and friends are connectors, not devices.
       "for c in /sys/class/drm/card[0-9]*; do " +
-        "case ${c##*/} in *-*) continue;; esac; d=$c/device; [ -e \"$d\" ] || continue; " +
-        "rs=active; read rs < \"$d/power/runtime_status\"; " +
-        "if [ \"$rs\" = suspended ]; then echo \"gpu ${c##*/} suspended\"; continue; fi; " +
+        "case ${c##*/} in *-*) continue;; esac; d=$c/device; [ -e \"$d\" ] || continue; id=${c##*/}; " +
+        // Connected outputs and whether each is lit. DRM answers both from
+        // cached connector state, so a sleeping GPU's are safe to read too.
+        "for o in \"$c\"-*; do st=; read st < \"$o/status\"; [ \"$st\" = connected ] || continue; " +
+          "e=disabled; read e < \"$o/enabled\"; echo \"gpu $id out ${o##*/$id-} $e\"; done; " +
+        // Runtime PM state and its time counters, kept by the PM core
+        // rather than the driver: every GPU gets this line, awake or not.
+        "rs=active; ta=-1; ts=-1; read rs < \"$d/power/runtime_status\"; " +
+        "read ta < \"$d/power/runtime_active_time\"; read ts < \"$d/power/runtime_suspended_time\"; " +
+        "echo \"gpu $id dev $rs $ta $ts\"; " +
+        "if [ \"$rs\" = suspended ]; then continue; fi; " +
         "for g in \"$d\"/tile*/gt*; do [ -r \"$g/gtidle/idle_residency_ms\" ] || continue; " +
           "read n < \"$g/gtidle/name\"; read i < \"$g/gtidle/idle_residency_ms\"; " +
           "read f < \"$g/freq0/cur_freq\"; read m < \"$g/freq0/rp0_freq\"; " +
@@ -937,20 +1203,47 @@ Panel {
     }
   }
 
-  // Device names change with hardware, not per tick: probed once, and again
-  // only when the set of accelerators does.
+  // Device names, drivers and nodes change with hardware, not per tick:
+  // probed once, and again only when the set of accelerators does.
   Process {
     id: nameProbe
     command: ["sh", "-c",
       "for c in /sys/class/drm/card[0-9]* /sys/class/accel/accel[0-9]*; do " +
-        "case ${c##*/} in *-*) continue;; esac; [ -e \"$c/device\" ] || continue; " +
-        "s=$(readlink -f \"$c/device\"); echo \"${c##*/} $(lspci -mm -s \"${s##*/}\" 2>/dev/null)\"; " +
-      "done"]
+        "case ${c##*/} in *-*) continue;; esac; [ -e \"$c/device\" ] || continue; n=${c##*/}; " +
+        "s=$(readlink -f \"$c/device\"); v=-; read v < \"$c/device/vendor\"; " +
+        "dr=$(readlink \"$c/device/driver\"); dr=${dr##*/}; " +
+        "r=-; for x in \"$c\"/device/drm/renderD*; do [ -e \"$x\" ] && r=${x##*/}; done; " +
+        "echo \"info $n ${s##*/} $v ${dr:--} $r\"; " +
+        "echo \"name $n $(lspci -mm -s \"${s##*/}\" 2>/dev/null)\"; " +
+      "done 2>/dev/null"]
     stdout: StdioCollector {
       id: nameCollector
       waitForEnd: true
       onStreamFinished: root.parseNames(nameCollector.text)
     }
+  }
+
+  // Who holds each GPU open: every fd of the user's processes that links to
+  // a DRM node or an NVIDIA device node, and the process's name. Only the
+  // links are read (readlink on /proc), never the devices, so a sleeping
+  // GPU stays asleep. Run only while the panel is open on a machine with an
+  // offload GPU; other users' processes are not visible and are skipped.
+  Process {
+    id: userProbe
+    command: ["sh", "-c",
+      "find /proc/[0-9]*/fd -maxdepth 1 \\( -lname '/dev/dri/*' -o -lname '/dev/nvidia[0-9]*' \\) " +
+        "-printf '%h %l\\n' 2>/dev/null | " +
+      "while read -r h l; do p=${h%/fd}; c=; read -r c 2>/dev/null < \"$p/comm\"; " +
+        "[ -n \"$c\" ] && echo \"use ${p##*/} $l $c\"; done"]
+    stdout: StdioCollector {
+      id: userCollector
+      waitForEnd: true
+      onStreamFinished: root.parseUsers(userCollector.text)
+    }
+  }
+
+  function startUserProbe() {
+    if (root.opened && root.hasOffloadGpu && !userProbe.running) userProbe.running = true
   }
 
   onAccelIdsChanged: if (accelIds.length > 0 && !nameProbe.running) nameProbe.running = true
@@ -984,6 +1277,7 @@ Panel {
       root.startSampler()
       root.startDeviceProbe()
       root.startDiskProbe()
+      root.startUserProbe()
     }
   }
 
@@ -1281,12 +1575,12 @@ Panel {
           Flow {
             width: parent.width
             spacing: Style.space(16)
-            visible: root.accelIds.length > 0
+            visible: root.tracedIds.length > 0
 
             LegendItem { kind: "cpu"; tint: root.loadColor(root.cpuShown); label: "CPU " + root.cpuPercentText }
 
             Repeater {
-              model: root.accelIds
+              model: root.tracedIds
 
               LegendItem {
                 required property string modelData
@@ -1396,7 +1690,7 @@ Panel {
 
           SectionHead {
             title: "ACCELERATORS"
-            value: root.deviceStale ? "not responding" : ""
+            value: root.deviceStale ? "not responding" : root.displayText
           }
 
           Row {
@@ -1431,6 +1725,35 @@ Panel {
                   width: accelRow.cellWidth
                 }
               }
+            }
+          }
+
+          // Who holds the offload GPU open, the full width of the section
+          // since names do not fit a cell. GPU clients first, then
+          // processes holding only its display node (the compositor).
+          Row {
+            id: usersRow
+            width: parent.width
+            spacing: Style.space(8)
+            visible: root.offloadIds.length > 0 && !root.deviceStale
+
+            PlainText {
+              id: usersLabel
+              text: root.offloadIds.map(function(id) { return "APPS ON " + root.accelLabel(id) }).join(" / ")
+              color: Qt.darker(root.bar.foreground, 1.4)
+              font.family: root.bar.fontFamily
+              font.pixelSize: Style.font.caption
+              font.bold: true
+              font.letterSpacing: 1.2
+            }
+
+            PlainText {
+              width: Math.max(0, usersRow.width - usersLabel.implicitWidth - usersRow.spacing)
+              text: root.offloadIds.map(function(id) { return root.usersText(id) }).join(" / ")
+              color: root.bar.foreground
+              font.family: root.bar.fontFamily
+              font.pixelSize: Style.font.bodySmall
+              elide: Text.ElideRight
             }
           }
         }
@@ -1624,6 +1947,9 @@ Panel {
     property color tint: root.ink
     property bool asleep: false
     property string centerText: ""
+    // Load colours the figure; a device shown only as awake or asleep
+    // passes its tint instead, since its arc is not a load.
+    property bool loadTinted: true
 
     // Animated copies, so the arcs sweep rather than jump between ticks.
     property real busyShown: asleep ? 0 : Math.max(0, busy)
@@ -1678,7 +2004,7 @@ Panel {
     PlainText {
       anchors.centerIn: parent
       text: gauge.centerText
-      color: gauge.asleep ? root.bar.foreground : root.loadColor(gauge.busy)
+      color: gauge.asleep ? root.bar.foreground : gauge.loadTinted ? root.loadColor(gauge.busy) : gauge.tint
       opacity: gauge.asleep ? 0.5 : 1
       font.family: root.bar.fontFamily
       font.pixelSize: Style.font.bodySmall
@@ -1696,6 +2022,9 @@ Panel {
     readonly property var info: root.accelState[deviceId] || ({})
     readonly property var facts: root.accelFacts(deviceId)
     readonly property bool asleep: info.asleep === true
+    // No load from the driver: the arc is the share of the last minute
+    // the device was awake, and the figure says on or off.
+    readonly property bool unmeasured: root.unmeasured(info)
     // Asleep or not answering: either way there is no load to show.
     readonly property bool quiet: asleep || info.stale === true
 
@@ -1706,8 +2035,10 @@ Panel {
     Gauge {
       id: cellGauge
       anchors.verticalCenter: parent.verticalCenter
-      busy: cell.info.busy !== undefined ? cell.info.busy : 0
-      clock: cell.info.clock !== undefined ? cell.info.clock : -1
+      busy: cell.unmeasured ? (cell.info.awake >= 0 ? cell.info.awake : 1)
+        : cell.info.busy !== undefined ? cell.info.busy : 0
+      clock: cell.unmeasured ? -1 : cell.info.clock !== undefined ? cell.info.clock : -1
+      loadTinted: !cell.unmeasured
       asleep: cell.quiet
       tint: root.accelTint(cell.deviceId)
       centerText: root.accelPercentText(cell.deviceId)
@@ -1741,16 +2072,18 @@ Panel {
 
       // Two fixed rows rather than a Repeater: the facts are rebuilt every
       // tick, and a Repeater would tear its delegates down each time.
-      FactRow { pair: cell.facts[0] || ["", ""] }
-      FactRow { pair: cell.facts[1] || ["", ""] }
+      FactRow { width: parent.width; pair: cell.facts[0] || ["", ""] }
+      FactRow { width: parent.width; pair: cell.facts[1] || ["", ""] }
     }
   }
 
   component FactRow: Row {
+    id: factRow
     property var pair: ["", ""]
     spacing: Style.space(6)
 
     PlainText {
+      id: factLabel
       width: Style.space(40)
       text: pair[0]
       color: Qt.darker(root.bar.foreground, 1.4)
@@ -1761,7 +2094,9 @@ Panel {
     }
 
     PlainText {
+      width: Math.max(0, factRow.width - factLabel.width - factRow.spacing)
       text: pair[1]
+      elide: Text.ElideRight
       color: root.bar.foreground
       font.family: root.bar.fontFamily
       font.pixelSize: Style.font.bodySmall

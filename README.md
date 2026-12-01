@@ -70,7 +70,10 @@ readout. The panel carries exact numbers.
 - **Accelerators**: a gauge per GPU and NPU, with the model, media-engine load
   and clock for the GPU, and clock and memory for the NPU. An NPU that has
   powered down dims and reads *asleep* rather than a misleading 0%. Machines
-  without one simply leave the column out.
+  without one simply leave the column out. On a hybrid laptop the GPUs are
+  labelled *iGPU* and *dGPU*, the header says which one drives the screens,
+  and a line under the gauges lists the apps holding the dGPU open (see
+  [Hybrid laptops](#hybrid-laptops)).
 - **Capacity**: memory and the chosen mount side by side. The memory bar is
   split: solid for what apps hold, dim for cache the kernel will hand back on
   demand. The disk side leads with free space, as `df` reports it, so the
@@ -108,7 +111,7 @@ resting on a threshold does not strobe.
 | Intel Arc and Xe graphics, Lunar Lake and later | `xe` | Load, media load, clock. Tested on an Arc 140V |
 | Older Intel integrated graphics | `i915` | Load and clock. Untested |
 | AMD Radeon | `amdgpu` | Load only, no clock arc. Untested |
-| NVIDIA | — | Not shown. Reading it means running `nvidia-smi` every sample |
+| NVIDIA | `nvidia`, `nouveau` | Awake or asleep, and the share of the last minute it was awake. No load: that means running `nvidia-smi` every sample |
 | Intel NPU, Meteor Lake and later | `intel_vpu` | Load, clock, memory. Tested on Lunar Lake |
 
 **GPU load** is the share of time the graphics engine was awake rather than in
@@ -125,6 +128,32 @@ work, so raise `gpuAlertAt` there if the line shows too often.
 
 A GPU that has been powered down is never read. On a discrete GPU, reading it
 would wake it and cost more battery than the widget is worth.
+
+### Hybrid laptops
+
+A laptop with Intel or AMD graphics in the CPU and a discrete GPU beside it
+gets a gauge for each. Each GPU is labelled *iGPU* or *dGPU* where the plugin can
+tell: NVIDIA's are discrete, Intel's integrated GPU always sits at PCI address
+`00:02.0`, and AMD's are labelled only as the other half of such a pair.
+Otherwise they read *GPU0*, *GPU1*, by card number.
+
+- **Which GPU shows the picture.** The section header reads *DISPLAY iGPU*,
+  *DISPLAY dGPU* or *DISPLAY iGPU + dGPU*, from the outputs each GPU has
+  lit. On many gaming laptops the HDMI port is wired to the dGPU, so plugging
+  in a monitor wakes it for as long as the monitor is on. *DISPLAY dGPU* with
+  only the built-in screen means the laptop's GPU switch (MUX) is in discrete
+  mode.
+- **A GPU without a load figure** (NVIDIA's driver publishes none in sysfs)
+  shows *on* or *off*. Its arc and *AWAKE* figure are the share of the last
+  minute it spent awake, and an *off* dGPU dims like a sleeping NPU.
+- **What keeps the dGPU awake.** While the panel is open, *APPS ON dGPU*
+  lists the processes holding it open, GPU clients first, then any process
+  holding only its display node, such as the compositor. A dGPU sleeps only
+  once nothing holds it, so this is the list to check when the battery drains
+  faster than it should. It covers your own processes only: other users',
+  root's included, are not visible without privileges. A child process can
+  inherit an open GPU file from its parent and hold the GPU without using it,
+  so a shell or `git` can show up here.
 
 ## Install
 
@@ -209,6 +238,10 @@ The device probe reads:
 - `xe`: `tile*/gt*/gtidle/idle_residency_ms` and `freq0/cur_freq`, `rp0_freq`
 - `i915`: `gt/gt0/rc6_residency_ms`, `gt_cur_freq_mhz`, `gt_RP0_freq_mhz`
 - `amdgpu`: `gpu_busy_percent`
+- every GPU, asleep or not: `power/runtime_status`, `runtime_active_time` and
+  `runtime_suspended_time`, which the kernel's power management keeps without
+  touching the device, and the `status` and `enabled` of its DRM connectors,
+  which DRM answers from cached state
 - `intel_vpu`: `npu_busy_time_us`, `npu_current_frequency_mhz`,
   `npu_max_frequency_mhz`, `npu_memory_utilization`
 - temperature: `temp1_input` of the `coretemp`, `k10temp` or `zenpower` hwmon
@@ -216,8 +249,15 @@ The device probe reads:
   costs milliseconds, and an NVMe read can wake the drive.
 - throttling: `cpu0/thermal_throttle/package_throttle_total_time_ms`, Intel only
 
+While the panel is open on a hybrid laptop, a fourth process runs each
+interval: `find` over `/proc/*/fd` for links to `/dev/dri/*` and
+`/dev/nvidia[0-9]*`, plus each match's `/proc/<pid>/comm`. It reads only the
+links, never the devices, so a sleeping dGPU stays asleep. It costs about
+15 ms and runs only while the panel is open.
+
 Each sample uses only `coreutils`, `awk` and `grep`, all part of a base Arch
-install. `lspci`, from `pciutils`, runs once at startup to name the devices.
+install, plus `findutils` for the app list. `lspci`, from `pciutils`, runs once
+at startup to name the devices.
 `btop` is needed only if you open it. *Disk usage* opens `disktree`, which
 current Omarchy installs. Without it, a floating terminal runs
 [`dua`](https://github.com/Byron/dua-cli), `gdu` or `ncdu`, whichever you have,
