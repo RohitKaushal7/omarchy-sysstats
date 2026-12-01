@@ -381,12 +381,17 @@ Panel {
     return names && root.accelInfo[id] && root.accelInfo[id].nodes ? names : null
   }
 
-  // The APPS fact: the first app and how many more, "cs2 +9".
+  // The APPS fact: the first app, and how many more ("+9") apart, so a long
+  // first name elides without taking the count with it.
   function usersText(id) {
     var names = root.gpuUserList(id)
     if (!names) return "…"
-    if (names.length === 0) return "none"
-    return names.length > 1 ? names[0] + " +" + (names.length - 1) : names[0]
+    return names.length === 0 ? "none" : names[0]
+  }
+
+  function usersMore(id) {
+    var names = root.gpuUserList(id)
+    return names && names.length > 1 ? "+" + (names.length - 1) : ""
   }
 
   // Hover list behind the APPS fact, one app per line. Processes holding
@@ -426,7 +431,7 @@ Panel {
     if (!s) return []
     var facts = root.deviceFacts(id, s)
     if (root.offloadGpu(id) && !root.deviceStale && facts.length > 1)
-      facts[1] = ["APPS", root.usersText(id), root.usersTip(id)]
+      facts[1] = ["APPS", root.usersText(id), root.usersTip(id), root.usersMore(id)]
     return facts
   }
 
@@ -2113,9 +2118,11 @@ Panel {
 
   component FactRow: Row {
     id: factRow
-    // [label, value] or [label, value, hover text].
+    // [label, value], optionally with hover text and a suffix that stays
+    // whole while the value elides: [label, value, hover, suffix].
     property var pair: ["", ""]
     readonly property string tip: pair[2] || ""
+    readonly property string suffix: pair[3] || ""
     spacing: Style.space(6)
 
     PlainText {
@@ -2129,19 +2136,40 @@ Panel {
       font.letterSpacing: 1.2
     }
 
-    PlainText {
+    Item {
       id: factValue
       width: Math.max(0, factRow.width - factLabel.width - factRow.spacing)
-      text: pair[1]
-      elide: Text.ElideRight
-      color: root.bar.foreground
-      font.family: root.bar.fontFamily
-      font.pixelSize: Style.font.bodySmall
+      height: factText.implicitHeight
+
+      Row {
+        id: factLine
+        spacing: Style.space(5)
+
+        PlainText {
+          id: factText
+          width: Math.min(implicitWidth, Math.max(0, factValue.width - (factMore.visible ? factMore.implicitWidth + factLine.spacing : 0)))
+          text: factRow.pair[1]
+          elide: Text.ElideRight
+          color: root.bar.foreground
+          font.family: root.bar.fontFamily
+          font.pixelSize: Style.font.bodySmall
+        }
+
+        PlainText {
+          id: factMore
+          visible: text !== ""
+          text: factRow.suffix
+          color: Qt.darker(root.bar.foreground, 1.4)
+          font.family: root.bar.fontFamily
+          font.pixelSize: Style.font.bodySmall
+        }
+      }
+
       // A dotted rule says there is more behind it; solid while hovered.
       Rectangle {
         visible: factRow.tip !== ""
         y: parent.height - 1
-        width: Math.min(parent.width, parent.contentWidth)
+        width: factLine.width
         height: 1
         color: root.bar.foreground
         opacity: factHover.containsMouse ? 0.7 : 0.25
@@ -2149,8 +2177,10 @@ Panel {
 
       MouseArea {
         id: factHover
-        anchors.fill: parent
-        anchors.margins: -Style.space(3)
+        x: -Style.space(3)
+        y: -Style.space(3)
+        width: factLine.width + Style.space(6)
+        height: parent.height + Style.space(6)
         enabled: factRow.tip !== ""
         hoverEnabled: true
         acceptedButtons: Qt.NoButton
@@ -2166,7 +2196,7 @@ Panel {
         y: -height - Style.space(6)
         x: {
           var origin = factValue.mapToItem(column, 0, 0)
-          var left = origin.x + factValue.width / 2 - width / 2
+          var left = origin.x + factLine.width / 2 - width / 2
           return Math.max(0, Math.min(column.width - width, left)) - origin.x
         }
       }
