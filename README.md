@@ -265,8 +265,11 @@ links, never the devices, so a sleeping dGPU stays asleep. It costs about
 15 ms and runs only while the panel is open.
 
 Each sample uses only `coreutils`, `awk` and `grep`, all part of a base Arch
-install, plus `findutils` for the app list. `lspci`, from `pciutils`, runs once
-at startup to name the devices.
+install, plus `findutils` for the app list. Devices are named once at startup
+from `pci.ids` (`hwdata`, also part of base), looked up with the vendor and
+device ids in sysfs. Not with `lspci`: it reads each device's PCI config
+space, and the kernel wakes a device from its deepest sleep (D3cold, where a
+laptop's NVIDIA GPU rests) to answer that.
 `btop` is needed only if you open it. *Disk usage* opens `disktree`, which
 current Omarchy installs. Without it, a floating terminal runs
 [`dua`](https://github.com/Byron/dua-cli), `gdu` or `ncdu`, whichever you have,

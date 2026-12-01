@@ -1258,17 +1258,32 @@ Panel {
 
   // Device names, drivers and nodes change with hardware, not per tick:
   // probed once, and again only when the set of accelerators does.
+  //
+  // Names come from pci.ids (hwdata, which pciutils and so Arch's base
+  // depend on) looked up with the vendor and device ids sysfs keeps in
+  // memory, not from lspci: lspci reads each device's PCI config space, and
+  // the kernel resumes a device in D3cold to answer that, which is where a
+  // laptop's NVIDIA dGPU sleeps. The output keeps lspci -mm's quoting
+  // ("class" "vendor" "device", the class left empty) for parseNames.
+  readonly property string pciNameScript:
+    "/^#/ { next } " +
+    "/^[0-9a-f][0-9a-f][0-9a-f][0-9a-f]  / { if (inv) exit; if (substr($0, 1, 4) == v) { inv = 1; vn = substr($0, 7) } next } " +
+    "inv && /^\\t[0-9a-f][0-9a-f][0-9a-f][0-9a-f]  / { if (substr($0, 2, 4) == d) dn = substr($0, 8) } " +
+    "END { gsub(/\"/, \"'\", vn); gsub(/\"/, \"'\", dn); " +
+    "if (vn != \"\") printf \"name %s %s \\\"\\\" \\\"%s\\\" \\\"%s\\\"\\n\", n, a, vn, dn }"
+
   Process {
     id: nameProbe
     command: ["sh", "-c",
       "for c in /sys/class/drm/card[0-9]* /sys/class/accel/accel[0-9]*; do " +
         "case ${c##*/} in *-*) continue;; esac; [ -e \"$c/device\" ] || continue; n=${c##*/}; " +
-        "s=$(readlink -f \"$c/device\"); v=-; read v < \"$c/device/vendor\"; " +
+        "s=$(readlink -f \"$c/device\"); v=-; dv=-; read v < \"$c/device/vendor\"; read dv < \"$c/device/device\"; " +
         "dr=$(readlink \"$c/device/driver\"); dr=${dr##*/}; " +
         "r=-; for x in \"$c\"/device/drm/renderD*; do [ -e \"$x\" ] && r=${x##*/}; done; " +
         "echo \"info $n ${s##*/} $v ${dr:--} $r\"; " +
-        "echo \"name $n $(lspci -mm -s \"${s##*/}\" 2>/dev/null)\"; " +
-      "done 2>/dev/null"]
+        "awk -v v=\"${v#0x}\" -v d=\"${dv#0x}\" -v n=\"$n\" -v a=\"${s##*/}\" \"$1\" /usr/share/hwdata/pci.ids; " +
+      "done 2>/dev/null",
+      "name-probe", root.pciNameScript]
     stdout: StdioCollector {
       id: nameCollector
       waitForEnd: true
