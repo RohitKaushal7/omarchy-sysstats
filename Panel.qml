@@ -280,6 +280,18 @@ Panel {
   property var accelInfo: ({})
   // Drivers that report load. Any other GPU is shown awake or asleep only.
   readonly property var loadDrivers: ({ i915: true, xe: true, amdgpu: true })
+  // NVIDIA publishes no load in sysfs, only through nvidia-smi, and asking
+  // it wakes a sleeping GPU and holds an idle one awake. So smiProbe asks
+  // only a GPU that is already awake, and one found idle (0%) that drives
+  // no screen is left alone for smiIdlePause seconds, long enough for the
+  // driver to put it to sleep if nothing else wants it. Per GPU:
+  // smiReadings {t, util, temp, watts, mhz, maxMhz}, smiPause the uptime
+  // before which it is not asked again. smiMissing: no nvidia-smi.
+  property var smiReadings: ({})
+  property var smiPause: ({})
+  property bool smiMissing: false
+  property real smiRunUptime: -1
+  readonly property real smiIdlePause: 30
   // Runtime-PM samples per device, {t, active, suspended} in seconds and
   // ms, covering the last awakeWindow seconds, for the awake share.
   property var awakeSamples: ({})
@@ -437,6 +449,10 @@ Panel {
 
   function deviceFacts(id, s) {
     var info = root.accelInfo[id] || {}
+    if (s.watts !== undefined && !root.deviceStale) return [
+      ["POWER", s.watts >= 0 ? Math.round(s.watts) + " W" : "—"],
+      ["TEMP", s.temp >= 0 ? Math.round(s.temp) + "°C" : "—"]
+    ]
     if (root.unmeasured(s)) {
       var driver = info.driver || "—"
       if (root.deviceStale) return [["AWAKE", "—"], ["DRIVER", driver]]
@@ -561,6 +577,8 @@ Panel {
       }
     }
 
+    root.applySmi(ids, state, uptime)
+
     var history = {}
     var traced = []
     for (var j = 0; j < ids.length; j++) {
@@ -591,6 +609,83 @@ Panel {
 
     root.gpuOver = root.overLimit(ids, state, "gpu", root.gpuAlertAt)
     root.npuOver = root.overLimit(ids, state, "npu", root.npuAlertAt)
+  }
+
+  // An awake NVIDIA GPU with a recent nvidia-smi reading is drawn like any
+  // other measured GPU: load, clock, power and temperature. A sleeping one
+  // forgets its reading, so it wakes as plain "on" until asked again.
+  function applySmi(ids, state, uptime) {
+    var readings = {}
+    var pause = {}
+    for (var i = 0; i < ids.length; i++) {
+      var id = ids[i]
+      var s = state[id]
+      var r = root.smiReadings[id]
+      if (s.kind !== "gpu" || s.asleep) continue
+      if (root.smiPause[id] !== undefined) pause[id] = root.smiPause[id]
+      if (!r || !(uptime >= 0) || uptime - r.t > root.smiIdlePause + 3 * root.refreshMs / 1000) continue
+      readings[id] = r
+      s.measured = true
+      s.busy = Math.max(0, Math.min(1, r.util / 100))
+      s.clockMhz = r.mhz >= 0 ? r.mhz : 0
+      s.clock = r.mhz >= 0 && r.maxMhz > 0 ? Math.min(1, r.mhz / r.maxMhz) : -1
+      s.watts = r.watts
+      s.temp = r.temp
+    }
+    root.smiReadings = readings
+    root.smiPause = pause
+  }
+
+  // The NVIDIA GPUs to ask this tick, as id/address pairs for smiProbe.
+  function smiTargets(uptime) {
+    var out = []
+    if (root.smiMissing || root.deviceStale) return out
+    var ids = root.gpuIds()
+    for (var i = 0; i < ids.length; i++) {
+      var id = ids[i]
+      var info = root.accelInfo[id]
+      var s = root.accelState[id]
+      if (!info || info.driver !== "nvidia" || !info.address || !s || s.asleep) continue
+      var lit = (s.outputs || []).some(function(o) { return o.on })
+      if (!lit && uptime < (root.smiPause[id] || 0)) continue
+      out.push(id, info.address)
+    }
+    return out
+  }
+
+  function startSmiProbe(uptime) {
+    if (smiProbe.running || !(uptime >= 0)) return
+    var targets = root.smiTargets(uptime)
+    if (targets.length === 0) return
+    root.smiRunUptime = uptime
+    smiProbe.targets = targets
+    smiProbe.running = true
+  }
+
+  // smiProbe output: "smi <id> <util>, <temp>, <watts>, <mhz>, <max-mhz>"
+  // per GPU asked (nvidia-smi's csv, "[N/A]" where it has no figure), or
+  // "nosmi".
+  function parseSmi(text) {
+    if (/^nosmi$/m.test(text)) { root.smiMissing = true; return }
+    var readings = Object.assign({}, root.smiReadings)
+    var pause = Object.assign({}, root.smiPause)
+    var lines = String(text).split("\n")
+    for (var i = 0; i < lines.length; i++) {
+      var m = lines[i].match(/^smi (\S+) (.*)$/)
+      if (!m) continue
+      var f = m[2].split(",").map(function(x) {
+        var v = x.trim()
+        return /^-?[0-9.]+$/.test(v) ? parseFloat(v) : -1
+      })
+      if (f.length < 5 || f[0] < 0) continue
+      var r = { t: root.smiRunUptime, util: f[0], temp: f[1], watts: f[2], mhz: f[3], maxMhz: f[4] }
+      readings[m[1]] = r
+      var s = root.accelState[m[1]]
+      var lit = !!s && (s.outputs || []).some(function(o) { return o.on })
+      pause[m[1]] = !lit && r.util <= 0 ? r.t + root.smiIdlePause : 0
+    }
+    root.smiReadings = readings
+    root.smiPause = pause
   }
 
   // True while any device of `kind` works above `limit` percent.
@@ -970,6 +1065,7 @@ Panel {
     if (complete && elapsed > 0) root.deviceAge = 0
     root.updateAccelerators(records, elapsed, uptime)
     if (uptime >= 0) root.prevDeviceUptime = uptime
+    root.startSmiProbe(uptime)
   }
 
   // Forget the previous samples, so the next delta starts from a fresh base.
@@ -996,6 +1092,8 @@ Panel {
     root.accelHistory = ({})
     root.prevAccel = ({})
     root.awakeSamples = ({})
+    root.smiReadings = ({})
+    root.smiPause = ({})
     root.prevDeviceUptime = -1
     root.throttleSamples = []
     root.throttleShare = 0
@@ -1223,6 +1321,31 @@ Panel {
       id: deviceCollector
       waitForEnd: true
       onStreamFinished: root.parseDevices(deviceCollector.text)
+    }
+  }
+
+  // nvidia-smi for the GPUs smiTargets picked, as id/address pairs after
+  // the script. Apart from deviceProbe, under a timeout: nvidia-smi goes
+  // through the driver and can stall. Each GPU's runtime PM state is read
+  // again right before asking it, so one that fell asleep since
+  // deviceProbe looked is skipped rather than woken.
+  Process {
+    id: smiProbe
+    property var targets: []
+    command: ["sh", "-c",
+      "command -v nvidia-smi >/dev/null || { echo nosmi; exit 0; }; " +
+      "while [ $# -ge 2 ]; do id=$1; a=$2; shift 2; " +
+        "rs=; read rs < \"/sys/bus/pci/devices/$a/power/runtime_status\"; " +
+        "case $rs in suspended|suspending|resuming) continue;; esac; " +
+        "out=$(timeout -k 1 3 nvidia-smi -i \"$a\" --format=csv,noheader,nounits " +
+          "--query-gpu=utilization.gpu,temperature.gpu,power.draw,clocks.gr,clocks.max.gr) " +
+          "&& echo \"smi $id $out\"; " +
+      "done 2>/dev/null",
+      "smi-probe"].concat(smiProbe.targets)
+    stdout: StdioCollector {
+      id: smiCollector
+      waitForEnd: true
+      onStreamFinished: root.parseSmi(smiCollector.text)
     }
   }
 

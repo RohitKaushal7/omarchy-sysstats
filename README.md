@@ -87,8 +87,8 @@ readout. The panel carries exact numbers.
   taken from UPower (the same source as Omarchy's power panel), so it costs
   nothing to read and updates as often as UPower does. On AC there is no figure: a plugged-in battery reports 0 W or
   its charge rate, neither of which is what the machine uses. Power for each
-  chip is not shown: Intel's and AMD's CPU energy counters are root-only, and
-  NVIDIA's needs `nvidia-smi`.
+  chip is not shown for the CPU or iGPU: Intel's and AMD's energy counters are
+  root-only. An awake NVIDIA GPU shows its own (see below).
 
 The same goes for every figure that stops arriving: three intervals without a
 fresh one and it reads as *not responding* or an em dash, never as the last
@@ -118,7 +118,8 @@ resting on a threshold does not strobe.
 | Intel Arc and Xe graphics, Lunar Lake and later | `xe` | Load, media load, clock. Tested on an Arc 140V |
 | Older Intel integrated graphics | `i915` | Load and clock. Untested |
 | AMD Radeon | `amdgpu` | Load only, no clock arc. Untested |
-| NVIDIA | `nvidia`, `nouveau` | Awake or asleep, and the share of the last minute it was awake. No load: that means running `nvidia-smi` every sample |
+| NVIDIA | `nvidia` | Load, clock, power and temperature from `nvidia-smi`, only while the GPU is already awake. Asleep: *off*, and the share of the last minute it was awake |
+| NVIDIA | `nouveau` | Awake or asleep, and the share of the last minute it was awake |
 | Intel NPU, Meteor Lake and later | `intel_vpu` | Load, clock, memory. Tested on Lunar Lake |
 
 **GPU load** is the share of time the graphics engine was awake rather than in
@@ -150,9 +151,18 @@ Otherwise they read *GPU0*, *GPU1*, by card number.
   in a monitor wakes it for as long as the monitor is on. *DISPLAY dGPU* with
   only the built-in screen means the laptop's GPU switch (MUX) is in discrete
   mode.
-- **A GPU without a load figure** (NVIDIA's driver publishes none in sysfs)
-  shows *on* or *off*. Its arc and *AWAKE* figure are the share of the last
-  minute it spent awake, and an *off* dGPU dims like a sleeping NPU.
+- **NVIDIA load without waking it.** NVIDIA's driver publishes no load in
+  sysfs, and `nvidia-smi`, the only way to ask, wakes a sleeping GPU and
+  keeps an idle one awake. So it is asked only while the GPU is already
+  awake, and its runtime power state is checked again right before. One
+  that drives a screen can never sleep, and is asked every interval. One
+  that drives none and reads 0% is left alone for 30 seconds, long enough
+  for the driver to put it to sleep if nothing else wants it; if it is still
+  awake after that, something else is keeping it so, and it is asked again.
+  While asleep, or awake with no reading yet, it shows *on* or *off*: its
+  arc and *AWAKE* figure are the share of the last minute it spent awake,
+  and an *off* dGPU dims like a sleeping NPU. Without `nvidia-smi`
+  (`nvidia-utils`), or with `nouveau`, that is all it shows.
 - **What keeps the dGPU awake.** While the panel is open, the dGPU's cell
   swaps its second row for *APPS*: the first process holding it open and how
   many more, such as *cs2 +9*. Hover it for the full list, GPU clients first,
@@ -258,7 +268,11 @@ The device probe reads:
   costs milliseconds, and an NVMe read can wake the drive.
 - throttling: `cpu0/thermal_throttle/package_throttle_total_time_ms`, Intel only
 
-While the panel is open on a hybrid laptop, a fourth process runs each
+On a machine with an NVIDIA GPU, a fourth process asks `nvidia-smi` for
+utilization, temperature, power draw and clock, under a 3-second timeout,
+only for a GPU that is awake (see [Hybrid laptops](#hybrid-laptops)).
+
+While the panel is open on a hybrid laptop, a fifth process runs each
 interval: `find` over `/proc/*/fd` for links to `/dev/dri/*` and
 `/dev/nvidia[0-9]*`, plus each match's `/proc/<pid>/comm`. It reads only the
 links, never the devices, so a sleeping dGPU stays asleep. It costs about
