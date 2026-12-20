@@ -464,7 +464,10 @@ Panel {
     if (root.deviceStale) return s.kind === "npu"
       ? [["CLOCK", "—"], ["MEM", "—"]]
       : [["MEDIA", "—"], ["CLOCK", "—"]]
-    var clock = s.clockMhz > 0 ? Math.round(s.clockMhz) + " MHz" : "—"
+    // "1.5 GHz" rather than "1500 MHz": the cell is narrow, and one
+    // character fewer keeps it whole with a wider bar font.
+    var clock = s.clockMhz >= 1000 ? (s.clockMhz / 1000).toFixed(1) + " GHz"
+      : s.clockMhz > 0 ? Math.round(s.clockMhz) + " MHz" : "—"
     if (s.kind === "npu") {
       return [
         s.asleep ? ["STATE", "asleep"] : ["CLOCK", clock],
@@ -578,6 +581,17 @@ Panel {
     }
 
     root.applySmi(ids, state, uptime)
+
+    // The iGPU first, then any other GPU, then the NPU: on a laptop whose
+    // NVIDIA driver loads first, card0 is the dGPU, and the iGPU, the one
+    // that drives the screen, would otherwise sit second.
+    var rank = function(id) {
+      if (state[id].kind !== "gpu") return 2
+      return root.gpuClass(id) === "i" ? 0 : 1
+    }
+    ids = [0, 1, 2].reduce(function(out, r) {
+      return out.concat(ids.filter(function(id) { return rank(id) === r }))
+    }, [])
 
     var history = {}
     var traced = []
@@ -748,6 +762,9 @@ Panel {
       // "Arc 130V/140V", "Radeon 780M", "RTX 4050 Max-Q / Mobile": the
       // brand already says graphics, and RTX already says GeForce.
       name = name.replace(/^(Arc|Radeon|Iris Xe)\s+Graphics\b/, "$1").replace(/^GeForce\s+(?=RTX|GTX|MX)/, "")
+      // "UHD Graphics 770" reads "UHD 770", like "Radeon 780M"; plain "UHD
+      // Graphics" keeps its second word, as "UHD" alone says too little.
+      name = name.replace(/^UHD\s+Graphics\s+(?=\S)/, "UHD ")
 
       var kind = root.accelKind(id).toUpperCase()
       if (name === "" || name.toUpperCase() === kind) {
